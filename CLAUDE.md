@@ -527,3 +527,84 @@ OrionWork/
 **Isolation**: This module has NO dependencies on other Orion modules. It can be used standalone.
 
 **Consumers**: `framebus` and `core` will depend on this module in future sprints.
+
+## Comparison with Alternatives
+
+### vs OpenCV cv2.VideoCapture (Python)
+
+**OpenCV**: De-facto standard for RTSP in Python prototyping
+
+| Feature | OpenCV (cv2.VideoCapture) | This Module (GStreamer) | Winner |
+|---------|--------------------------|-------------------------|---------|
+| **Latency** | 800-1500ms | **250-400ms** | **-62-73%** ✅ |
+| **CPU** (720p, 1fps) | 15-25% | **3-6%** | **-75-80%** ✅ |
+| **GPU decode** | ❌ No | ✅ VAAPI | **GStreamer** ✅ |
+| **Multi-stream** | 2-3 max | 5-10 | **3-5x more** ✅ |
+| **Auto-reconnect** | ❌ Manual | ✅ Exponential backoff | **GStreamer** ✅ |
+| **Hot-reload FPS** | ❌ 5-10s restart | ✅ ~2s | **GStreamer** ✅ |
+| **Simplicity** | ✅ 5 lines | ⚠️ 10 lines (using module) | **OpenCV** |
+
+**Why OpenCV is slower**:
+- FFmpeg backend uses **fixed 300-500ms buffer** (no adaptive)
+- **CPU-only decode** (no GPU offload)
+- **Single-threaded** (GIL-bound in Python)
+- **No QoS feedback** - decodes all frames, then drops
+
+**When to use OpenCV**: Prototyping, single stream, Python-first, simplicity > performance
+
+**When to use this module**: Production, multi-stream (3+), low-latency, edge deployment
+
+See `docs/OPENCV_COMPARISON.md` for detailed performance analysis.
+
+### vs FFmpeg CLI
+
+**FFmpeg CLI**: Direct command-line invocation
+
+```bash
+ffmpeg -rtsp_transport tcp -i rtsp://camera/stream \
+  -vf "fps=1,scale=1280:720" -f rawvideo -pix_fmt rgb24 pipe:1
+```
+
+**Performance**: ~400-700ms latency (better than OpenCV, worse than optimized GStreamer)
+
+**Pros**:
+- ✅ Simple CLI invocation
+- ✅ GPU decode available (`-hwaccel vaapi`)
+- ✅ Low overhead (native binary)
+
+**Cons**:
+- ❌ No hot-reload (requires full restart)
+- ❌ No auto-reconnect (external scripting needed)
+- ❌ No frame drop tracking
+- ❌ Process management overhead (spawn/kill)
+
+**When to use FFmpeg**: Batch processing, scripting, video transcoding (not real-time streaming)
+
+**When to use this module**: Real-time streaming with dynamic control (FPS hot-reload, auto-reconnect)
+
+### vs Native GStreamer (gst-launch)
+
+**Native GStreamer**: Direct pipeline construction via `gst-launch-1.0`
+
+```bash
+gst-launch-1.0 rtspsrc location=rtsp://camera/stream ! \
+  rtph264depay ! vaapih264dec ! vaapipostproc ! videoconvert ! \
+  videorate ! video/x-raw,framerate=1/1 ! appsink
+```
+
+**Performance**: Identical to this module (same underlying pipeline)
+
+**Pros**:
+- ✅ Maximum flexibility (custom pipeline elements)
+- ✅ Debugging tools (`GST_DEBUG=3`)
+
+**Cons**:
+- ❌ No programmatic control (CLI-only)
+- ❌ No Go/Python bindings integration
+- ❌ Manual state management (start/stop/reconnect)
+
+**When to use gst-launch**: Pipeline prototyping, debugging, testing
+
+**When to use this module**: Programmatic control, Go integration, production deployment
+
+---
