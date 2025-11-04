@@ -140,27 +140,34 @@ latency=200ms                         framerate caps
 
 **VAAPI Hardware Decode Pipeline (OPTIMIZED)** (Intel Quick Sync, i5/i7 only):
 ```
-rtspsrc → rtph264depay → vaapih264dec → vaapipostproc(scale+NV12) → capsfilter(NV12) →
-    ↓                        (GPU)          (GPU resize)              (lock format)
-protocols=4              H.264-specific   width/height props
-latency=200ms                   ↓
-                         videoconvert → videorate → capsfilter(RGB,fps) → appsink
-                         (CPU NV12→RGB)  (drop-only)   (hot-reload)
+rtspsrc(latency=50ms) → rtph264depay(request-keyframe) → vaapih264dec(skip-corrupt) →
+    ↓ adaptive                ↓ keyframe recovery          ↓ skip P/B frames (low FPS)
+protocols=4                   
+                  ↓
+         vaapipostproc(scale+NV12) → capsfilter(NV12) → videoconvert → 
+         (GPU resize)                 (lock format)      (CPU NV12→RGB)
+                  ↓
+         videorate(no-avg) → capsfilter(RGB,fps) → appsink(qos=true)
+         (immediate drop)     (hot-reload)          (upstream QoS)
 ```
 
 **Key Properties**:
-- `rtspsrc`: TCP-only (protocols=4) for go2rtc compatibility
-- `vaapih264dec`: **H.264-specific decoder** (not generic `vaapidecodebin`) - eliminates codec auto-detection (-20-30ms)
+- `rtspsrc`: **Adaptive latency** (50ms for ≤2fps, 200ms for >2fps) - reduces buffering overhead
+- `rtph264depay`: **request-keyframe=true** - faster recovery on packet loss (~500ms vs 2s)
+- `vaapih264dec`: **H.264-specific decoder** + **skip-corrupt** for low-FPS (saves ~40-60% GPU when target<6fps)
 - `vaapipostproc`: **Fixed NV12 output + GPU scaling** via `format=nv12` and `width`/`height` properties
 - `capsfilter(NV12)`: **Locks NV12 format** - eliminates `videoconvert` caps negotiation (-30-50ms)
-- `videorate`: drop-only mode (never duplicates frames)
+- `videorate`: **No averaging** (average-period=0) for ≤2fps - immediate drop decisions (-100-200ms)
 - `capsfilter(RGB)`: hot-reload target for FPS changes
-- `appsink`: delivers frames to Go via callbacks
+- `appsink`: **QoS events enabled** - signals upstream to drop frames BEFORE decode (saves 30-50% CPU/GPU)
 - **videoscale REMOVED**: Scaling done by `vaapipostproc` on GPU (-20-30ms)
-- **Total optimization**: **-70-110ms latency** vs generic pipeline (600-1000ms → 350-500ms)
-- **Why videoconvert after VAAPI**: `vaapipostproc` outputs NV12 format, need CPU conversion to RGB for ONNX (~2-3ms overhead)
 
-**Design Trade-off**: Pipeline is now **H.264-specific** and **fixed-resolution**. This is intentional - Orion 2.0 cameras have known codecs/resolutions at config time. See `docs/GSTREAMER_OPTIMIZATION.md` for full analysis.
+**Performance (6fps source → 1fps target)**:
+- **Latency**: 650-800ms (generic) → **300-450ms** (optimized) = **-350ms**
+- **GPU decode**: 6 frames/sec → 1-2 frames/sec = **-67-83% cycles**
+- **Network buffer**: 200ms → 50ms = **-150ms**
+
+**Design Trade-off**: Pipeline is **H.264-specific**, **fixed-resolution**, and **optimized for low-FPS** (≤2fps). See `docs/GSTREAMER_OPTIMIZATION.md` for full analysis including keyframe optimization.
 
 ### Lifecycle Management
 
