@@ -116,6 +116,16 @@ func NewRTSPStream(cfg RTSPConfig) (*RTSPStream, error) {
 		reconnectCfg.MaxRetryDelay = cfg.ReconnectMaxDelay
 	}
 
+	// Calculate optimal frame buffer size (complejidad por diseño)
+	// Goal: 0.5s of buffering, clamped to [5, 30]
+	bufferSize := int(cfg.TargetFPS * 0.5)
+	if bufferSize < 5 {
+		bufferSize = 5
+	}
+	if bufferSize > 30 {
+		bufferSize = 30
+	}
+
 	s := &RTSPStream{
 		rtspURL:      cfg.URL,
 		width:        width,
@@ -123,7 +133,7 @@ func NewRTSPStream(cfg RTSPConfig) (*RTSPStream, error) {
 		targetFPS:    cfg.TargetFPS,
 		sourceStream: cfg.SourceStream,
 		acceleration: cfg.Acceleration,
-		frames:       make(chan Frame, 10), // Buffer 10 frames
+		frames:       make(chan Frame, bufferSize),
 		reconnectCfg: reconnectCfg,
 		reconnectState: &rtsp.ReconnectState{
 			Reconnects: new(uint32),
@@ -136,6 +146,7 @@ func NewRTSPStream(cfg RTSPConfig) (*RTSPStream, error) {
 		"target_fps", cfg.TargetFPS,
 		"source_stream", cfg.SourceStream,
 		"acceleration", cfg.Acceleration.String(),
+		"frame_buffer_size", bufferSize,
 	)
 
 	return s, nil

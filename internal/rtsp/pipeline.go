@@ -72,58 +72,66 @@ func CreatePipeline(cfg PipelineConfig) (*PipelineElements, error) {
 		AccelSoftware = 2
 	)
 
-	var decoder, vaapiPostproc, converter, scaler *gst.Element
+	var decoder, vaapiPostproc, capsNV12, converter *gst.Element
 	usingVAAPI := false
 
 	switch cfg.Acceleration {
 	case AccelVAAPI:
-		// Force VAAPI - fail if not available
-		decoder, err = gst.NewElement("vaapidecodebin")
+		// Force VAAPI with H.264-specific decoder (not generic vaapidecodebin)
+		decoder, err = gst.NewElement("vaapih264dec")
 		if err != nil {
-			return nil, fmt.Errorf("failed to create vaapidecodebin (VAAPI required): %w", err)
+			return nil, fmt.Errorf("failed to create vaapih264dec (VAAPI H.264 required): %w", err)
 		}
+		decoder.SetProperty("max-errors", 10)
 
 		vaapiPostproc, err = gst.NewElement("vaapipostproc")
 		if err != nil {
 			return nil, fmt.Errorf("failed to create vaapipostproc (VAAPI required): %w", err)
 		}
+		vaapiPostproc.SetProperty("format", "nv12")
+		vaapiPostproc.SetProperty("width", cfg.Width)
+		vaapiPostproc.SetProperty("height", cfg.Height)
 
-		// VAAPI outputs NV12 (YUV), need videoconvert to RGB
+		capsNV12, err = gst.NewElement("capsfilter")
+		if err != nil {
+			return nil, fmt.Errorf("failed to create capsfilter for NV12: %w", err)
+		}
+		capsNV12.SetProperty("caps", gst.NewCapsFromString("video/x-raw(memory:VASurface),format=NV12"))
+
 		converter, err = gst.NewElement("videoconvert")
 		if err != nil {
 			return nil, fmt.Errorf("failed to create videoconvert: %w", err)
 		}
 
-		scaler, err = gst.NewElement("videoscale")
-		if err != nil {
-			return nil, fmt.Errorf("failed to create videoscale: %w", err)
-		}
-
 		usingVAAPI = true
 
 	case AccelAuto:
-		// Try VAAPI, fallback to software
-		decoder, err = gst.NewElement("vaapidecodebin")
+		// Try VAAPI H.264-specific decoder, fallback to software
+		decoder, err = gst.NewElement("vaapih264dec")
 		if err == nil {
 			vaapiPostproc, err = gst.NewElement("vaapipostproc")
 			if err == nil {
-				// VAAPI available
+				decoder.SetProperty("max-errors", 10)
+				vaapiPostproc.SetProperty("format", "nv12")
+				vaapiPostproc.SetProperty("width", cfg.Width)
+				vaapiPostproc.SetProperty("height", cfg.Height)
+
+				capsNV12, _ = gst.NewElement("capsfilter")
+				capsNV12.SetProperty("caps", gst.NewCapsFromString("video/x-raw(memory:VASurface),format=NV12"))
+
 				converter, _ = gst.NewElement("videoconvert")
-				scaler, _ = gst.NewElement("videoscale")
 				usingVAAPI = true
 			} else {
-				// vaapipostproc failed, fallback to software
 				vaapiPostproc = nil
+				capsNV12 = nil
 				decoder, _ = gst.NewElement("avdec_h264")
 				converter, _ = gst.NewElement("videoconvert")
-				scaler, _ = gst.NewElement("videoscale")
 			}
 		} else {
-			// vaapidecodebin failed, use software
 			vaapiPostproc = nil
+			capsNV12 = nil
 			decoder, _ = gst.NewElement("avdec_h264")
 			converter, _ = gst.NewElement("videoconvert")
-			scaler, _ = gst.NewElement("videoscale")
 		}
 
 	case AccelSoftware:
@@ -136,11 +144,6 @@ func CreatePipeline(cfg PipelineConfig) (*PipelineElements, error) {
 		converter, err = gst.NewElement("videoconvert")
 		if err != nil {
 			return nil, fmt.Errorf("failed to create videoconvert: %w", err)
-		}
-
-		scaler, err = gst.NewElement("videoscale")
-		if err != nil {
-			return nil, fmt.Errorf("failed to create videoscale: %w", err)
 		}
 
 	default:
@@ -177,14 +180,14 @@ func CreatePipeline(cfg PipelineConfig) (*PipelineElements, error) {
 
 	// Add all elements to pipeline (conditionally based on VAAPI usage)
 	if usingVAAPI {
-		// VAAPI pipeline: rtspsrc → rtph264depay → vaapidecodebin → vaapipostproc → videoconvert → videoscale → videorate → capsfilter → appsink
+		// VAAPI optimized pipeline: rtspsrc → rtph264depay → vaapih264dec → vaapipostproc(scale+NV12) → capsfilter(NV12) → videoconvert → videorate → capsfilter(RGB) → appsink
 		pipeline.AddMany(
 			rtspsrc,
 			rtph264depay,
 			decoder,
 			vaapiPostproc,
+			capsNV12,
 			converter,
-			scaler,
 			videorate,
 			capsfilter,
 			appsink.Element,
@@ -195,8 +198,8 @@ func CreatePipeline(cfg PipelineConfig) (*PipelineElements, error) {
 			rtph264depay,
 			decoder,
 			vaapiPostproc,
+			capsNV12,
 			converter,
-			scaler,
 			videorate,
 			capsfilter,
 			appsink.Element,
@@ -204,13 +207,12 @@ func CreatePipeline(cfg PipelineConfig) (*PipelineElements, error) {
 			return nil, fmt.Errorf("failed to link VAAPI pipeline elements: %w", err)
 		}
 	} else {
-		// Software pipeline: rtspsrc → rtph264depay → avdec_h264 → videoconvert → videoscale → videorate → capsfilter → appsink
+		// Software pipeline: rtspsrc → rtph264depay → avdec_h264 → videoconvert → videorate → capsfilter → appsink
 		pipeline.AddMany(
 			rtspsrc,
 			rtph264depay,
 			decoder,
 			converter,
-			scaler,
 			videorate,
 			capsfilter,
 			appsink.Element,
@@ -221,7 +223,6 @@ func CreatePipeline(cfg PipelineConfig) (*PipelineElements, error) {
 			rtph264depay,
 			decoder,
 			converter,
-			scaler,
 			videorate,
 			capsfilter,
 			appsink.Element,
