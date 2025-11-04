@@ -57,6 +57,9 @@ func CreatePipeline(cfg PipelineConfig) (*PipelineElements, error) {
 	}
 	rtspsrc.SetProperty("location", cfg.RTSPURL)
 	rtspsrc.SetProperty("protocols", 4) // TCP only
+	rtspsrc.SetProperty("buffer-mode", 3) // auto mode (adaptive)
+	rtspsrc.SetProperty("ntp-sync", false) // Don't sync to NTP (reduces overhead)
+	rtspsrc.SetProperty("tcp-timeout", uint64(10000000)) // 10s TCP timeout (was 20s default)
 	
 	// Adaptive latency based on target FPS
 	// Low FPS (≤2Hz): Reduce buffer to 50ms (latency not critical)
@@ -92,6 +95,7 @@ func CreatePipeline(cfg PipelineConfig) (*PipelineElements, error) {
 			return nil, fmt.Errorf("failed to create vaapih264dec (VAAPI H.264 required): %w", err)
 		}
 		decoder.SetProperty("max-errors", 10)
+		decoder.SetProperty("low-latency", true) // Push frames immediately, don't wait for B-frames
 		
 		// CRITICAL: Skip non-reference frames when output FPS < input FPS
 		// Saves ~80% GPU cycles when target=1fps, source=6fps
@@ -117,6 +121,10 @@ func CreatePipeline(cfg PipelineConfig) (*PipelineElements, error) {
 		if err != nil {
 			return nil, fmt.Errorf("failed to create videoconvert: %w", err)
 		}
+		// Optimize YUV→RGB conversion (runs on CPU after GPU decode)
+		converter.SetProperty("n-threads", 0)              // 0 = auto-detect cores
+		converter.SetProperty("dither", 0)                 // No dithering (faster, minimal quality loss)
+		converter.SetProperty("chroma-mode", 0)            // Full chroma resampling (quality over speed)
 
 		usingVAAPI = true
 
@@ -127,6 +135,7 @@ func CreatePipeline(cfg PipelineConfig) (*PipelineElements, error) {
 			vaapiPostproc, err = gst.NewElement("vaapipostproc")
 			if err == nil {
 				decoder.SetProperty("max-errors", 10)
+				decoder.SetProperty("low-latency", true)
 				
 				// Apply low-FPS optimization
 				if cfg.TargetFPS < 6.0 {
@@ -141,18 +150,31 @@ func CreatePipeline(cfg PipelineConfig) (*PipelineElements, error) {
 				capsNV12.SetProperty("caps", gst.NewCapsFromString("video/x-raw(memory:VASurface),format=NV12"))
 
 				converter, _ = gst.NewElement("videoconvert")
+				converter.SetProperty("n-threads", 0)
+				converter.SetProperty("dither", 0)
+				converter.SetProperty("chroma-mode", 0)
 				usingVAAPI = true
 			} else {
 				vaapiPostproc = nil
 				capsNV12 = nil
 				decoder, _ = gst.NewElement("avdec_h264")
+				decoder.SetProperty("max-threads", 0)
+				decoder.SetProperty("output-corrupt", false)
 				converter, _ = gst.NewElement("videoconvert")
+				converter.SetProperty("n-threads", 0)
+				converter.SetProperty("dither", 0)
+				converter.SetProperty("chroma-mode", 0)
 			}
 		} else {
 			vaapiPostproc = nil
 			capsNV12 = nil
 			decoder, _ = gst.NewElement("avdec_h264")
+			decoder.SetProperty("max-threads", 0)
+			decoder.SetProperty("output-corrupt", false)
 			converter, _ = gst.NewElement("videoconvert")
+			converter.SetProperty("n-threads", 0)
+			converter.SetProperty("dither", 0)
+			converter.SetProperty("chroma-mode", 0)
 		}
 
 	case AccelSoftware:
@@ -161,11 +183,16 @@ func CreatePipeline(cfg PipelineConfig) (*PipelineElements, error) {
 		if err != nil {
 			return nil, fmt.Errorf("failed to create avdec_h264: %w", err)
 		}
+		decoder.SetProperty("max-threads", 0)     // Auto-detect CPU cores
+		decoder.SetProperty("output-corrupt", false) // Skip corrupt frames
 
 		converter, err = gst.NewElement("videoconvert")
 		if err != nil {
 			return nil, fmt.Errorf("failed to create videoconvert: %w", err)
 		}
+		converter.SetProperty("n-threads", 0)
+		converter.SetProperty("dither", 0)
+		converter.SetProperty("chroma-mode", 0)
 
 	default:
 		return nil, fmt.Errorf("invalid acceleration mode: %d", cfg.Acceleration)
